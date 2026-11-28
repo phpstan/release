@@ -28,6 +28,7 @@ on: # zizmor: ignore[concurrency-limits]
           - phpstan-strict-rules
           - phpstan-symfony
           - phpstan-webmozart-assert
+          - release-test
       tag:
         description: "Tag, such as 2.3.8"
         required: true
