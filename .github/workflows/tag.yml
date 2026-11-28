@@ -1,0 +1,261 @@
+name: "Tag a release"
+
+# Shows in the run list and in the approval notification
+run-name: "Tag phpstan/${{ inputs.repository }} ${{ inputs.tag }}"
+
+on: # zizmor: ignore[concurrency-limits]
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Repository to tag (phpstan and turbo-ext are tagged automatically after phpstan-src)"
+        required: true
+        type: choice
+        options:
+          - phpstan-src
+          - phpdoc-parser
+          - extension-installer
+          - php-8-stubs
+          - tally
+          - build-cs
+          - build-infection
+          - phpstan-beberlei-assert
+          - phpstan-deprecation-rules
+          - phpstan-dibi
+          - phpstan-doctrine
+          - phpstan-mockery
+          - phpstan-nette
+          - phpstan-phpunit
+          - phpstan-strict-rules
+          - phpstan-symfony
+          - phpstan-webmozart-assert
+      tag:
+        description: "Tag, such as 2.3.8"
+        required: true
+        type: string
+      branch:
+        description: "Branch to tag the head of (empty: X.Y.x for phpstan-src, the default branch elsewhere)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: tag-${{ inputs.repository }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    name: "Resolve the commit and show what will be tagged"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: "Resolve"
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: phpstan/${{ inputs.repository }}
+          REPO_NAME: ${{ inputs.repository }}
+          TAG: ${{ inputs.tag }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::$TAG is not a version like 2.3.8"
+            exit 1
+          fi
+          if [ -z "$BRANCH" ]; then
+            if [ "$REPO_NAME" = "phpstan-src" ]; then
+              BRANCH="${TAG%.*}.x"
+            else
+              BRANCH="$(gh api "repos/$REPO" --jq .default_branch)"
+            fi
+          fi
+          if [ "$REPO_NAME" = "phpstan-src" ] && [ "$BRANCH" != "${TAG%.*}.x" ]; then
+            echo "::error::phpstan-src $TAG must be tagged on ${TAG%.*}.x, not $BRANCH"
+            exit 1
+          fi
+          if gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::$REPO already has tag $TAG"
+            exit 1
+          fi
+          SHA="$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)"
+          PREV="$(git ls-remote --tags --refs "https://github.com/$REPO.git" | sed 's|.*refs/tags/||' | sort -V | tail -n 1)"
+          {
+            echo "## phpstan/$REPO_NAME $TAG"
+            echo
+            echo "Commit: https://github.com/$REPO/commit/$SHA (head of \`$BRANCH\`)"
+            if [ -n "$PREV" ]; then
+              echo
+              echo "Latest existing tag: $PREV. Changes: https://github.com/$REPO/compare/$PREV...$SHA"
+              echo
+              echo '```'
+              gh api "repos/$REPO/compare/$PREV...$SHA" --jq '.commits[] | .sha[0:8] + " " + (.commit.message | split("\n")[0])' | tail -n 50
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  tag:
+    name: "Create the tag"
+    needs: preview
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - name: "Mint a token for this repository only"
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ inputs.repository }}
+          permission-contents: write
+
+      - name: "Create the annotated tag"
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: phpstan/${{ inputs.repository }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.preview.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag_object="$(gh api "repos/$REPO/git/tags" -f tag="$TAG" -f message="$TAG" -f object="$SHA" -f type=commit --jq .sha)"
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$tag_object" > /dev/null
+          echo "Tagged https://github.com/$REPO/commit/$SHA as $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  follow:
+    name: "Tag phpstan/turbo-ext and phpstan/phpstan after verifying the builds"
+    needs: [preview, tag]
+    if: inputs.repository == 'phpstan-src'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release-follow
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      SRC_SHA: ${{ needs.preview.outputs.sha }}
+    steps:
+      - name: "Checkout phpstan-src"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: phpstan/phpstan-src
+          ref: ${{ needs.preview.outputs.sha }}
+          fetch-depth: 0
+          path: src
+          persist-credentials: false
+
+      - name: "Wait for the turbo-ext split commit and check it matches the tag"
+        id: turbo
+        run: |
+          set -euo pipefail
+          BRANCH="${TAG%.*}.x"
+          tag_src="$(git -C src rev-list -1 --first-parent "$SRC_SHA" -- turbo-ext)"
+          git init -q turbo
+          split=""
+          for _ in $(seq 1 40); do
+            git -C turbo fetch -q https://github.com/phpstan/turbo-ext.git "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            split="$(git -C turbo log "refs/remotes/origin/$BRANCH" --format='%H%x09%(trailers:key=Split-From,valueonly,separator=)' | awk -F'\t' -v want="$tag_src" '$2 == want && !found {print $1; found = 1}')"
+            [ -n "$split" ] && break
+            sleep 30
+          done
+          if [ -z "$split" ]; then
+            echo "::error::No commit on phpstan/turbo-ext $BRANCH carries Split-From: $tag_src"
+            exit 1
+          fi
+          # Exactly phpstan-src's turbo-ext/ at the tag, apart from the generated VERSION.txt
+          if ! diff <(git -C src ls-tree -r "$SRC_SHA:turbo-ext" | grep -v $'\tVERSION.txt$') \
+                    <(git -C turbo ls-tree -r "$split" | grep -v $'\tVERSION.txt$'); then
+            echo "::error::Split commit $split does not match turbo-ext/ of phpstan-src $SRC_SHA"
+            exit 1
+          fi
+          echo "sha=$split" >> "$GITHUB_OUTPUT"
+
+      - name: "Mint a token for phpstan/turbo-ext"
+        id: turbo-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: turbo-ext
+          permission-contents: write
+
+      - name: "Tag phpstan/turbo-ext"
+        env:
+          GH_TOKEN: ${{ steps.turbo-token.outputs.token }}
+          SHA: ${{ steps.turbo.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh api repos/phpstan/turbo-ext/git/refs -f ref="refs/tags/$TAG" -f sha="$SHA" > /dev/null
+          echo "Tagged phpstan/turbo-ext $SHA as $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Wait for the release commit in phpstan/phpstan and verify it"
+        id: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="${TAG%.*}.x"
+          found=()
+          for _ in $(seq 1 120); do
+            mapfile -t found < <(gh api "repos/phpstan/phpstan/commits?sha=$BRANCH&per_page=30" --jq '.[] | select(.commit.message == "PHPStan " + $ENV.TAG) | .sha')
+            [ "${#found[@]}" -gt 0 ] && break
+            sleep 30
+          done
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one commit 'PHPStan $TAG' on phpstan/phpstan $BRANCH, found ${#found[@]}"
+            exit 1
+          fi
+          dist="${found[0]}"
+
+          # The release commit may change only the release artifacts
+          files="$(gh api "repos/phpstan/phpstan/commits/$dist" --jq '.files[].filename')"
+          unexpected="$(grep -vE '^(phpstan\.phar|phpstan\.phar\.asc|\.phar-checksum|turbo-ext/\.version|turbo-ext/[^/]+/phpstan_turbo[^/]*)$' <<< "$files" || true)"
+          if [ -n "$unexpected" ]; then
+            echo "::error::Release commit $dist changes unexpected files:"
+            echo "$unexpected"
+            exit 1
+          fi
+
+          # It was built from the tagged phpstan-src commit
+          if [ "$(curl -fsSL "https://raw.githubusercontent.com/phpstan/phpstan/$dist/.phar-checksum" | sed -n 2p)" != "$SRC_SHA" ]; then
+            echo "::error::.phar-checksum of $dist does not name phpstan-src $SRC_SHA"
+            exit 1
+          fi
+
+          # Every binary it adds or changes has build provenance from phar.yml at this tag and commit
+          while IFS= read -r file; do
+            case "$file" in
+              phpstan.phar|turbo-ext/*/phpstan_turbo*) ;;
+              *) continue ;;
+            esac
+            curl -fsSL -o artifact "https://raw.githubusercontent.com/phpstan/phpstan/$dist/$file"
+            gh attestation verify artifact --repo phpstan/phpstan-src \
+              --signer-workflow phpstan/phpstan-src/.github/workflows/phar.yml \
+              --source-ref "refs/tags/$TAG" --source-digest "$SRC_SHA" \
+              --deny-self-hosted-runners > /dev/null
+            echo "verified: $file"
+          done <<< "$files"
+          echo "sha=$dist" >> "$GITHUB_OUTPUT"
+
+      - name: "Mint a token for phpstan/phpstan"
+        id: dist-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: phpstan
+          permission-contents: write
+
+      - name: "Tag phpstan/phpstan"
+        env:
+          GH_TOKEN: ${{ steps.dist-token.outputs.token }}
+          SHA: ${{ steps.dist.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tag_object="$(gh api repos/phpstan/phpstan/git/tags -f tag="$TAG" -f message="$TAG" -f object="$SHA" -f type=commit --jq .sha)"
+          gh api repos/phpstan/phpstan/git/refs -f ref="refs/tags/$TAG" -f sha="$tag_object" > /dev/null
+          echo "Tagged phpstan/phpstan $SHA as $TAG" >> "$GITHUB_STEP_SUMMARY"
